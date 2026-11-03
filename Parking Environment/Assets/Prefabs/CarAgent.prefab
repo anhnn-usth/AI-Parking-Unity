@@ -1171,8 +1171,8 @@ BoxCollider:
   m_IsTrigger: 0
   m_Enabled: 1
   serializedVersion: 2
-  m_Size: {x: 0.019197728, y: 0.007777594, z: 0.043234065}
-  m_Center: {x: -0.00008336931, y: 0.0063164383, z: 0.0016328883}
+  m_Size: {x: 0.0164, y: 0.007777594, z: 0.0396}
+  m_Center: {x: 0, y: 0.0063164383, z: 0.00125}
 --- !u!65 &7065669719147339500
 BoxCollider:
   m_ObjectHideFlags: 0

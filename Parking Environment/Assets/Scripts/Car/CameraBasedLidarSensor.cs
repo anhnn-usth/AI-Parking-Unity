@@ -134,7 +134,9 @@ namespace UnityStandardAssets.Vehicles.Car
         private static readonly int BaseColorShaderId = Shader.PropertyToID("_BaseColor");
         private static readonly int ColorShaderId = Shader.PropertyToID("_Color");
 
+        private static readonly List<CameraBasedLidarSensor> activeSensors = new List<CameraBasedLidarSensor>();
         private static CameraBasedLidarSensor primaryVisualSensor;
+        private static Camera cachedDisplayCamera;
         private static Mesh sharedSphereMesh;
         private static Material sharedPointMaterial;
         private MaterialPropertyBlock pointPropertyBlock;
@@ -184,6 +186,21 @@ namespace UnityStandardAssets.Vehicles.Car
         public float[] LatestNormalizedRanges => normalizedRanges;
 
         /// <summary>
+        /// True when this sensor belongs to the active ego vehicle currently focused by the display camera.
+        /// </summary>
+        public bool IsPrimaryVisualSensor
+        {
+            get
+            {
+                if (primaryVisualSensor == null)
+                {
+                    UpdatePrimaryVisualSensor();
+                }
+                return primaryVisualSensor == null || primaryVisualSensor == this;
+            }
+        }
+
+        /// <summary>
         /// Read-only access to the latest 3D Point Cloud coordinates (x, y, z) in ego-car local space (in meters).
         /// </summary>
         public Vector3[] LatestLocalPointCloudXYZ => localPointCloudXYZ;
@@ -228,6 +245,7 @@ namespace UnityStandardAssets.Vehicles.Car
             AllocateBuffers();
             lastScanTime = -999f;
             isInitialized = true;
+            UpdatePrimaryVisualSensor();
         }
 
         /// <summary>
@@ -964,18 +982,121 @@ namespace UnityStandardAssets.Vehicles.Car
 
         private void OnEnable()
         {
-            if (primaryVisualSensor == null)
+            if (!activeSensors.Contains(this))
             {
-                primaryVisualSensor = this;
+                activeSensors.Add(this);
             }
+            UpdatePrimaryVisualSensor();
         }
 
         private void OnDisable()
         {
+            activeSensors.Remove(this);
             if (primaryVisualSensor == this)
             {
                 primaryVisualSensor = null;
+                UpdatePrimaryVisualSensor();
             }
+        }
+
+        private static bool IsLidarRigCamera(Camera cam)
+        {
+            if (cam == null)
+            {
+                return false;
+            }
+
+            if (cam.GetComponentInParent<CameraBasedLidarSensor>() != null ||
+                cam.GetComponentInParent<CarController>() != null)
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static Camera ResolveDisplayCamera()
+        {
+            if (cachedDisplayCamera != null && cachedDisplayCamera.isActiveAndEnabled && cachedDisplayCamera.targetTexture == null && !IsLidarRigCamera(cachedDisplayCamera))
+            {
+                if (cachedDisplayCamera.targetDisplay != 0)
+                {
+                    cachedDisplayCamera.targetDisplay = 0;
+                }
+                return cachedDisplayCamera;
+            }
+
+            Camera mainCam = Camera.main;
+            if (mainCam != null && mainCam.isActiveAndEnabled && mainCam.targetTexture == null && !IsLidarRigCamera(mainCam))
+            {
+                if (mainCam.targetDisplay != 0)
+                {
+                    mainCam.targetDisplay = 0;
+                }
+                cachedDisplayCamera = mainCam;
+                return cachedDisplayCamera;
+            }
+
+            Camera[] allCams = FindObjectsByType<Camera>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+            for (int i = 0; i < allCams.Length; i++)
+            {
+                Camera cam = allCams[i];
+                if (cam == null || !cam.enabled || cam.targetTexture != null || IsLidarRigCamera(cam))
+                {
+                    continue;
+                }
+
+                // Ensure the scene overview camera renders to Display 1 (targetDisplay = 0) and is tagged MainCamera
+                // so Game View and OnGUI() 3D Point Cloud HUD render properly in both 90Deg and Parallel scenes.
+                if (cam.targetDisplay != 0)
+                {
+                    cam.targetDisplay = 0;
+                }
+                if (cam.CompareTag("Untagged"))
+                {
+                    cam.tag = "MainCamera";
+                }
+
+                cachedDisplayCamera = cam;
+                return cachedDisplayCamera;
+            }
+
+            return null;
+        }
+
+        private static void UpdatePrimaryVisualSensor()
+        {
+            Camera displayCam = ResolveDisplayCamera();
+            CameraBasedLidarSensor bestSensor = null;
+            float bestDistSq = float.MaxValue;
+
+            for (int i = activeSensors.Count - 1; i >= 0; i--)
+            {
+                CameraBasedLidarSensor s = activeSensors[i];
+                if (s == null || !s.isActiveAndEnabled)
+                {
+                    activeSensors.RemoveAt(i);
+                    continue;
+                }
+
+                if (displayCam != null)
+                {
+                    Vector2 camXZ = new Vector2(displayCam.transform.position.x, displayCam.transform.position.z);
+                    Vector2 sensorXZ = new Vector2(s.transform.position.x, s.transform.position.z);
+                    float distSq = (camXZ - sensorXZ).sqrMagnitude;
+                    if (distSq < bestDistSq)
+                    {
+                        bestDistSq = distSq;
+                        bestSensor = s;
+                    }
+                }
+                else if (bestSensor == null || (s.transform.root != null && s.transform.root.name == "Environment"))
+                {
+                    bestSensor = s;
+                }
+            }
+
+            primaryVisualSensor = bestSensor;
         }
 
         private static Texture2D viewerWhiteTex;
@@ -1018,7 +1139,23 @@ namespace UnityStandardAssets.Vehicles.Car
 
         private void LateUpdate()
         {
-            if (!isInitialized || primaryVisualSensor != this || !ShouldRenderVisuals())
+            if (!isInitialized || !ShouldRenderVisuals())
+            {
+                return;
+            }
+
+            if (primaryVisualSensor == null)
+            {
+                UpdatePrimaryVisualSensor();
+            }
+
+            if (primaryVisualSensor != this)
+            {
+                return;
+            }
+
+            UpdatePrimaryVisualSensor();
+            if (primaryVisualSensor != this)
             {
                 return;
             }
@@ -1102,8 +1239,8 @@ namespace UnityStandardAssets.Vehicles.Car
                 return;
             }
 
-            // Render 3D point cloud spheres ONLY to Camera.main so they are NEVER rendered into any LiDAR depth camera
-            Camera displayCam = Camera.main;
+            // Render 3D point cloud spheres ONLY to the display camera so they are NEVER rendered into any LiDAR depth camera
+            Camera displayCam = ResolveDisplayCamera();
             if (displayCam == null)
             {
                 return;
@@ -1138,9 +1275,11 @@ namespace UnityStandardAssets.Vehicles.Car
 
         private void OnDestroy()
         {
+            activeSensors.Remove(this);
             if (primaryVisualSensor == this)
             {
                 primaryVisualSensor = null;
+                UpdatePrimaryVisualSensor();
             }
             ReleaseTextures();
         }
@@ -1154,9 +1293,18 @@ namespace UnityStandardAssets.Vehicles.Car
                 return;
             }
 
+            if (primaryVisualSensor == null)
+            {
+                UpdatePrimaryVisualSensor();
+            }
+
             if (primaryVisualSensor != null && primaryVisualSensor != this)
             {
-                return;
+                Camera currentCam = Camera.current;
+                if (currentCam == null || Vector3.Distance(currentCam.transform.position, transform.position) > 30f)
+                {
+                    return;
+                }
             }
 
             int count = Mathf.Min(lastWorldRayOrigins.Length, normalizedRanges.Length);

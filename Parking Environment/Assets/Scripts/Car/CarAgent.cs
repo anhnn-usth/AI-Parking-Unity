@@ -38,6 +38,14 @@ namespace UnityStandardAssets.Vehicles.Car{
         public CameraBasedLidarSensor.LidarSamplingMode lidarSamplingMode = CameraBasedLidarSensor.LidarSamplingMode.CameraDepthShader;
         public float lidarRangeNoiseStdDev = 0f;
 
+        [Header("3D Point Cloud Visualization")]
+        public bool render3DPointCloud = true;
+        public bool show3DPointCloudViewer = true;
+        public bool show3DElevationStalks = true;
+        public bool drawDebugRays = false;
+        [Range(0.02f, 0.3f)]
+        public float pointCloudSphereRadius = 0.1f;
+
         private CarController carController;
         EnvironmentParameters defaultParameters;
         private Rigidbody rb;
@@ -101,6 +109,41 @@ namespace UnityStandardAssets.Vehicles.Car{
             steps = 0;
         }
 
+        private void FitCollidersToVisualBody(){
+            BoxCollider[] egoBoxColliders = GetComponentsInChildren<BoxCollider>(true);
+            foreach(BoxCollider col in egoBoxColliders){
+                if(col != null && !col.isTrigger && col.size.z > 0.03f && col.size.z < 0.1f){
+                    col.size = new Vector3(0.0164f, col.size.y, 0.0396f);
+                    col.center = new Vector3(0f, col.center.y, 0.00125f);
+                }
+            }
+
+            Transform envRoot = transform.parent != null ? transform.parent : transform.root;
+            if(envRoot != null && envRoot != transform){
+                BoxCollider[] envBoxColliders = envRoot.GetComponentsInChildren<BoxCollider>(true);
+                foreach(BoxCollider col in envBoxColliders){
+                    if(col == null || col.transform.IsChildOf(transform) || col.isTrigger){
+                        continue;
+                    }
+                    bool isObstacleCar = col.CompareTag("Car") ||
+                                         (col.transform.parent != null && col.transform.parent.CompareTag("Car"));
+                    if(isObstacleCar && col.size.z > 0.03f && col.size.z < 0.1f){
+                        col.size = new Vector3(0.0166f, col.size.y, 0.0415f);
+                        col.center = new Vector3(0f, col.center.y, 0.00039165735f);
+                    }
+                }
+
+                WheelCollider[] envWheelColliders = envRoot.GetComponentsInChildren<WheelCollider>(true);
+                foreach(WheelCollider wc in envWheelColliders){
+                    if(wc != null && !wc.transform.IsChildOf(transform)){
+                        wc.enabled = false;
+                    }
+                }
+            }
+
+            Physics.SyncTransforms();
+        }
+
         public override void Initialize(){
             carController = GetComponent<CarController>();
             rb = GetComponent<Rigidbody>();
@@ -116,6 +159,7 @@ namespace UnityStandardAssets.Vehicles.Car{
             
             lastPosition = startPosition;
 
+            FitCollidersToVisualBody();
             SetupLidarSensor();
             Reset();
             if(useLegacyRgbCameraSensors){
@@ -371,6 +415,11 @@ namespace UnityStandardAssets.Vehicles.Car{
             lidarSensor.rotationFrequencyHz = lidarRotationFrequencyHz;
             lidarSensor.samplingMode = lidarSamplingMode;
             lidarSensor.rangeNoiseStdDev = lidarRangeNoiseStdDev;
+            lidarSensor.render3DPointCloud = render3DPointCloud;
+            lidarSensor.show3DPointCloudViewer = show3DPointCloudViewer;
+            lidarSensor.show3DElevationStalks = show3DElevationStalks;
+            lidarSensor.drawDebugRays = drawDebugRays;
+            lidarSensor.pointCloudSphereRadius = pointCloudSphereRadius;
 
             lidarSensor.Initialize(carCameras);
 
@@ -443,6 +492,14 @@ namespace UnityStandardAssets.Vehicles.Car{
         public override void Heuristic(in ActionBuffers actionsOut)
         {
             ActionSegment<float> continuousActionsOut = actionsOut.ContinuousActions;
+
+            if (lidarSensor != null && !lidarSensor.IsPrimaryVisualSensor)
+            {
+                continuousActionsOut[0] = 0f;
+                continuousActionsOut[1] = -1f;
+                continuousActionsOut[2] = -1f;
+                return;
+            }
 
             float steering = Input.GetAxis("Horizontal"); //-1 to 1
             float accel = Input.GetAxis("Accelerate");  //0 to 1
