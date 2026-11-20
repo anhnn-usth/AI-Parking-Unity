@@ -88,8 +88,8 @@ namespace UnityStandardAssets.Vehicles.Car
         [Tooltip("Automatically bypass 3D point-cloud GUI and mesh rendering when connected to a Python ML-Agents trainer to maximize training speed and guarantee zero visual overhead.")]
         public bool autoDisableVisualsDuringTraining = true;
 
-        [Tooltip("Render 3D point cloud spheres directly in the 3D scene (visible only to Main Camera, never to LiDAR cameras).")]
-        public bool render3DPointCloud = true;
+        [Tooltip("Render 3D point cloud spheres directly in the 3D scene (visible only to Main Camera, never to LiDAR cameras). Disabled by default so no meshes appear in the environment.")]
+        public bool render3DPointCloud = false;
 
         [Tooltip("Show the interactive 3D Perspective Point-Cloud Viewer HUD in the Game View (drag with mouse to orbit in 3D).")]
         public bool show3DPointCloudViewer = true;
@@ -1124,7 +1124,8 @@ namespace UnityStandardAssets.Vehicles.Car
 
         private bool ShouldRenderVisuals()
         {
-            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+            // Never render point-cloud visuals in standalone builds (Built Profiles) or headless mode
+            if (!Application.isEditor || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
             {
                 return false;
             }

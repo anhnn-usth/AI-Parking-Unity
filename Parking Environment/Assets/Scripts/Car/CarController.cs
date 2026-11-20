@@ -57,6 +57,27 @@ namespace UnityStandardAssets.Vehicles.Car
         public float MaxSpeed{get { return m_Topspeed; }}
         public float Revs { get; private set; }
         public float AccelInput { get; private set; }
+        public float MaxSteeringAngle { get { return m_MaximumSteerAngle > 0f ? m_MaximumSteerAngle : 40f; } }
+        public WheelCollider[] WheelColliders { get { return m_WheelColliders; } }
+        public GameObject[] WheelMeshes { get { return m_WheelMeshes; } }
+        public float WheelBase
+        {
+            get
+            {
+                if (m_WheelColliders != null && m_WheelColliders.Length >= 4 &&
+                    m_WheelColliders[0] != null && m_WheelColliders[2] != null)
+                {
+                    float dz = Mathf.Abs(
+                        transform.InverseTransformPoint(m_WheelColliders[0].transform.position).z -
+                        transform.InverseTransformPoint(m_WheelColliders[2].transform.position).z);
+                    if (dz > 0.5f)
+                    {
+                        return dz;
+                    }
+                }
+                return 2.537f;
+            }
+        }
 
         // Use this for initialization
         private void Start()

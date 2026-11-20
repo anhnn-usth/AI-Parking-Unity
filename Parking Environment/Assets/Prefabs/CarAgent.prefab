@@ -871,6 +871,7 @@ GameObject:
   - component: {fileID: 7925184598841732247}
   - component: {fileID: 5532211428068986616}
   - component: {fileID: 4391216934180027276}
+  - component: {fileID: 4391216934180027279}
   m_Layer: 0
   m_Name: CarAgent
   m_TagString: Player
@@ -989,6 +990,12 @@ MonoBehaviour:
   cameraHeight: 200
   cameraGrayScale: 0
   sensorCompressionType: 1
+  useHybridAStar: 1
+  pathPlanner: {fileID: 4391216934180027279}
+  waypointReachThreshold: 1.5
+  visualizeHybridAStarPath: 1
+  visualizeHybridAStarCarPoses: 1
+  visualizeHybridAStarWheels: 1
   isResetting: 0
   isLookingForSpot: 1
 --- !u!114 &7925184598841732249
@@ -1004,7 +1011,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   m_BrainParameters:
-    VectorObservationSize: 385
+    VectorObservationSize: 387
     NumStackedVectorObservations: 1
     m_ActionSpec:
       m_NumContinuousActions: 3
@@ -1077,6 +1084,41 @@ MonoBehaviour:
   NumStepsToRecord: 0
   DemonstrationName: 90deg_RandSpawnTraff
   DemonstrationDirectory: Demos
+--- !u!114 &4391216934180027279
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 4391216934180027278}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 7ec6f312d10403ccbbb82a8ceb656ac4, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  xyResolution: 0.4
+  yawResolution: 10
+  stepSize: 1
+  integrationSubSteps: 4
+  maxIterations: 5000
+  reversePenalty: 1.35
+  gearSwitchPenalty: 2
+  steerPenalty: 0.25
+  steerChangePenalty: 0.35
+  headingPenaltyWeight: 1.5
+  goalDistanceTolerance: 0.85
+  goalAngleTolerance: 15
+  allowBidirectionalGoalHeading: 1
+  carWidth: 1.64
+  carLength: 3.96
+  carHeight: 1.25
+  safetyMargin: 0.06
+  groundClearanceHeight: 0.28
+  waypointReachThreshold: 1.5
+  visualizePathInEditor: 1
+  visualizeCarPoses: 1
+  visualizeWheelPositions: 1
+  poseVisualizationInterval: 1
 --- !u!1 &4966355901550628889
 GameObject:
   m_ObjectHideFlags: 0

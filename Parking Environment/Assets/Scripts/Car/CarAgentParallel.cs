@@ -39,12 +39,20 @@ namespace UnityStandardAssets.Vehicles.Car{
         public float lidarRangeNoiseStdDev = 0f;
 
         [Header("3D Point Cloud Visualization")]
-        public bool render3DPointCloud = true;
+        public bool render3DPointCloud = false;
         public bool show3DPointCloudViewer = true;
         public bool show3DElevationStalks = true;
         public bool drawDebugRays = false;
         [Range(0.02f, 0.3f)]
         public float pointCloudSphereRadius = 0.1f;
+
+        [Header("Hybrid A* Path Generator (Guidance Only)")]
+        public bool useHybridAStar = true;
+        public HybridAStarPlanner pathPlanner;
+        public float waypointReachThreshold = 1.5f;
+        public bool visualizeHybridAStarPath = true;
+        public bool visualizeHybridAStarCarPoses = true;
+        public bool visualizeHybridAStarWheels = true;
 
         public bool enableLogging = true;
 
@@ -63,6 +71,10 @@ namespace UnityStandardAssets.Vehicles.Car{
         private Vector3 lastPosition;
 
         void FixedUpdate(){
+            if(useHybridAStar && pathPlanner != null && pathPlanner.HasValidPath){
+                pathPlanner.UpdateWaypointProgression(transform.position);
+            }
+
             // Get desicion from python by requesting the next action
             RequestDecision();
             // If agent get's too par from it's target, stop the episode and reset the agent
@@ -135,6 +147,36 @@ namespace UnityStandardAssets.Vehicles.Car{
             return reward;            
         }
 
+        private void SetupHybridAStarPlanner(){
+            if(!useHybridAStar){
+                return;
+            }
+
+            if(pathPlanner == null){
+                pathPlanner = GetComponent<HybridAStarPlanner>();
+            }
+            if(pathPlanner == null){
+                pathPlanner = gameObject.AddComponent<HybridAStarPlanner>();
+            }
+
+            pathPlanner.waypointReachThreshold = waypointReachThreshold;
+            pathPlanner.allowBidirectionalGoalHeading = false;
+            pathPlanner.visualizePathInEditor = Application.isEditor && visualizeHybridAStarPath;
+            pathPlanner.visualizeCarPoses = visualizeHybridAStarCarPoses;
+            pathPlanner.visualizeWheelPositions = visualizeHybridAStarWheels;
+            pathPlanner.InitializeVehicleGeometry(carController);
+        }
+
+        private void UpdateVectorObservationSize(){
+            BehaviorParameters behaviorParams = GetComponent<BehaviorParameters>();
+            if(behaviorParams != null && behaviorParams.BrainParameters != null){
+                int pathObsSize = useHybridAStar ? (pathPlanner != null ? pathPlanner.ObservationSize : 2) : 0;
+                int lidarObsSize = (useLidarSensor && lidarSensor != null) ? lidarSensor.ObservationSize : 0;
+                behaviorParams.BrainParameters.VectorObservationSize = 1 + pathObsSize + lidarObsSize;
+                behaviorParams.BrainParameters.NumStackedVectorObservations = 1;
+            }
+        }
+
         private void SetupLidarSensor(){
             if(!useLidarSensor){
                 return;
@@ -157,19 +199,15 @@ namespace UnityStandardAssets.Vehicles.Car{
             lidarSensor.rotationFrequencyHz = lidarRotationFrequencyHz;
             lidarSensor.samplingMode = lidarSamplingMode;
             lidarSensor.rangeNoiseStdDev = lidarRangeNoiseStdDev;
-            lidarSensor.render3DPointCloud = render3DPointCloud;
-            lidarSensor.show3DPointCloudViewer = show3DPointCloudViewer;
+            lidarSensor.render3DPointCloud = false;
+            lidarSensor.show3DPointCloudViewer = Application.isEditor && show3DPointCloudViewer;
             lidarSensor.show3DElevationStalks = show3DElevationStalks;
-            lidarSensor.drawDebugRays = drawDebugRays;
+            lidarSensor.drawDebugRays = Application.isEditor && drawDebugRays;
             lidarSensor.pointCloudSphereRadius = pointCloudSphereRadius;
 
             lidarSensor.Initialize(carCameras);
 
-            BehaviorParameters behaviorParams = GetComponent<BehaviorParameters>();
-            if(behaviorParams != null && behaviorParams.BrainParameters != null){
-                behaviorParams.BrainParameters.VectorObservationSize = 1 + lidarSensor.ObservationSize;
-                behaviorParams.BrainParameters.NumStackedVectorObservations = 1;
-            }
+            UpdateVectorObservationSize();
 
             // FixedUpdate already calls RequestDecision(); disable redundant DecisionRequester if attached
             DecisionRequester decisionRequester = GetComponent<DecisionRequester>();
@@ -210,12 +248,22 @@ namespace UnityStandardAssets.Vehicles.Car{
             rb.transform.rotation = startRotation;
             rb.linearVelocity = Vector3.zero;
             rb.angularVelocity = Vector3.zero;
+            Physics.SyncTransforms();
 
             if(lidarSensor != null){
                 lidarSensor.ResetSensor();
             }
 
+            GenerateGuidingPath();
+
             steps = 0;
+        }
+
+        private void GenerateGuidingPath(){
+            if(!useHybridAStar || pathPlanner == null || target == null){
+                return;
+            }
+            pathPlanner.GeneratePath(transform.position, transform.rotation, target.transform.position, target.transform.rotation);
         }
 
         private void FitCollidersToVisualBody(){
@@ -271,7 +319,9 @@ namespace UnityStandardAssets.Vehicles.Car{
             envRadiusZ = Mathf.Max(envRadiusZ, 15f);
 
             FitCollidersToVisualBody();
+            SetupHybridAStarPlanner();
             SetupLidarSensor();
+            UpdateVectorObservationSize();
             Reset();
             if(useLegacyRgbCameraSensors){
                 AddCameras();
@@ -284,6 +334,19 @@ namespace UnityStandardAssets.Vehicles.Car{
 
         public override void CollectObservations(VectorSensor sensor){
             sensor.AddObservation(carController.CurrentSpeed);
+
+            if(useHybridAStar){
+                if(pathPlanner != null && pathPlanner.HasValidPath){
+                    Vector2 guidingCoord = pathPlanner.GetGuidingCoordinateLocal(transform);
+                    sensor.AddObservation(guidingCoord.x);
+                    sensor.AddObservation(guidingCoord.y);
+                }
+                else{
+                    sensor.AddObservation(0f);
+                    sensor.AddObservation(0f);
+                }
+            }
+
             if(useLidarSensor && lidarSensor != null){
                 float[] lidarObservations = lidarSensor.Perceive();
                 sensor.AddObservation(lidarObservations);

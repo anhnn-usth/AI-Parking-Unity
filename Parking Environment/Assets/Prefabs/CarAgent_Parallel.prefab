@@ -1466,6 +1466,7 @@ GameObject:
   - component: {fileID: 2395270261977727233}
   - component: {fileID: 2395270261977727247}
   - component: {fileID: 1259234144}
+  - component: {fileID: 2395270261977727248}
   m_Layer: 0
   m_Name: CarAgent_Parallel
   m_TagString: Player
@@ -1583,6 +1584,12 @@ MonoBehaviour:
   cameraHeight: 200
   cameraGrayScale: 1
   sensorCompressionType: 1
+  useHybridAStar: 1
+  pathPlanner: {fileID: 2395270261977727248}
+  waypointReachThreshold: 1.5
+  visualizeHybridAStarPath: 1
+  visualizeHybridAStarCarPoses: 1
+  visualizeHybridAStarWheels: 1
   enableLogging: 0
 --- !u!114 &2395270261977727233
 MonoBehaviour:
@@ -1597,7 +1604,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   m_BrainParameters:
-    VectorObservationSize: 385
+    VectorObservationSize: 387
     NumStackedVectorObservations: 1
     m_ActionSpec:
       m_NumContinuousActions: 3
@@ -1654,3 +1661,38 @@ MonoBehaviour:
   rayMissColor: {r: 1, g: 1, b: 1, a: 1}
   m_StartVerticalOffset: 0.4
   m_EndVerticalOffset: 0.4
+--- !u!114 &2395270261977727248
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 8085896964947580438}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 7ec6f312d10403ccbbb82a8ceb656ac4, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  xyResolution: 0.4
+  yawResolution: 10
+  stepSize: 1
+  integrationSubSteps: 4
+  maxIterations: 5000
+  reversePenalty: 1.35
+  gearSwitchPenalty: 2
+  steerPenalty: 0.25
+  steerChangePenalty: 0.35
+  headingPenaltyWeight: 1.5
+  goalDistanceTolerance: 0.85
+  goalAngleTolerance: 15
+  allowBidirectionalGoalHeading: 0
+  carWidth: 1.64
+  carLength: 3.96
+  carHeight: 1.25
+  safetyMargin: 0.06
+  groundClearanceHeight: 0.28
+  waypointReachThreshold: 1.5
+  visualizePathInEditor: 1
+  visualizeCarPoses: 1
+  visualizeWheelPositions: 1
+  poseVisualizationInterval: 1
