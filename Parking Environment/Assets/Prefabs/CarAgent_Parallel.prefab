@@ -1580,10 +1580,12 @@ MonoBehaviour:
   - {fileID: 5782158255552654523}
   - {fileID: 5782158254862440445}
   - {fileID: 5782158255914769948}
-  cameraWidth: 200
-  cameraHeight: 200
-  cameraGrayScale: 1
+  cameraWidth: 64
+  cameraHeight: 64
+  cameraGrayScale: 0
   sensorCompressionType: 1
+  useGpuRgbCameras: 1
+  showRgbSurroundViewer: 1
   useHybridAStar: 1
   pathPlanner: {fileID: 2395270261977727248}
   waypointReachThreshold: 1.5

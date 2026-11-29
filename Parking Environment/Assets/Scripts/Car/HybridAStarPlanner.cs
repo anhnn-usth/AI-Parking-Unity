@@ -94,7 +94,23 @@ namespace UnityStandardAssets.Vehicles.Car
         public float safetyMargin = 0.06f;
 
         [Tooltip("Height above the vehicle base below which flat colliders (e.g., road asphalt/Plane) are ignored as ground.")]
-        public float groundClearanceHeight = 0.28f;
+        public float groundClearanceHeight = 0.08f;
+
+        [Header("Door-Opening Clearance & Neighbor Centering")]
+        [Tooltip("Minimum physical side-to-side lateral clearance (in meters) required so neither the ego vehicle nor an adjacent car blocks door opening.")]
+        public float minDoorOpenClearance = 0.55f;
+
+        [Tooltip("Comfortable real-world side-to-side lateral clearance (in meters) allowing both ego and neighboring car owners to open their doors comfortably.")]
+        public float comfortableDoorOpenClearance = 0.75f;
+
+        [Tooltip("Soft cost penalty weight applied during Hybrid A* expansion when a pose encroaches into the comfortable door-opening zone of the ego or neighboring car.")]
+        public float doorClearancePenaltyWeight = 1.25f;
+
+        [Tooltip("Maximum lateral offset (in meters) from the door-centered goal pose allowed when terminating Hybrid A* search.")]
+        public float goalLateralDoorTolerance = 0.30f;
+
+        [Tooltip("Visualize the left and right door-opening clearance zones at the planned goal pose in the Unity Editor.")]
+        public bool visualizeDoorClearanceZones = true;
 
         [Header("Waypoint Guidance Progression")]
         [Tooltip("Distance threshold (in meters) at which the active guiding waypoint advances to the next waypoint along the path.")]
@@ -337,6 +353,10 @@ namespace UnityStandardAssets.Vehicles.Car
             float startYaw = NormalizeAngle360(startRot.eulerAngles.y);
             float goalYaw = NormalizeAngle360(goalRot.eulerAngles.y);
 
+            // Center and adjust the planned goal pose relative to neighboring parked cars
+            // so neither the ego vehicle nor adjacent vehicles have their doors blocked when parked.
+            goalPos = AdjustGoalForDoorClearance(goalPos, goalRot, groundY);
+
             SearchNode startNode = CreateSearchNode(
                 startPos.x,
                 startPos.z,
@@ -448,6 +468,11 @@ namespace UnityStandardAssets.Vehicles.Car
                         if (current.parent != null)
                         {
                             stepCost += steerChangePenalty * (Mathf.Abs(steerDeg - current.steerAngle) / maxSteer);
+                        }
+
+                        if (doorClearancePenaltyWeight > 0f)
+                        {
+                            stepCost += ComputeDoorClearanceStepPenalty(new Vector3(simX, groundY, simZ), nextYawDeg);
                         }
 
                         float newGCost = current.gCost + stepCost;
@@ -611,7 +636,308 @@ namespace UnityStandardAssets.Vehicles.Car
                 angleDiff = Mathf.Min(angleDiff, reverseGoalDiff);
             }
 
-            return angleDiff <= goalAngleTolerance;
+            if (angleDiff > goalAngleTolerance)
+            {
+                return false;
+            }
+
+            // Enforce lateral alignment and door-opening clearance at the goal so Hybrid A*
+            // does not terminate early on an off-center pose that blocks ego or neighbor doors.
+            Quaternion goalRot = Quaternion.Euler(0f, goalYaw, 0f);
+            Vector3 goalRight = goalRot * Vector3.right;
+            float lateralError = Mathf.Abs(dx * goalRight.x + dz * goalRight.z);
+            float maxLateralError = Mathf.Min(Mathf.Max(0.15f, goalLateralDoorTolerance), goalDistanceTolerance);
+            if (lateralError > maxLateralError)
+            {
+                return false;
+            }
+
+            Quaternion nodeRot = Quaternion.Euler(0f, node.yaw, 0f);
+            Vector3 nodePos = new Vector3(node.x, transform.position.y, node.z);
+            float minClearance = EvaluateDoorOpeningClearance(
+                nodePos,
+                nodeRot,
+                out float leftClearance,
+                out float rightClearance,
+                out _,
+                out _);
+
+            if (minClearance < minDoorOpenClearance)
+            {
+                // Only reject if the bay is actually wide enough to achieve minDoorOpenClearance
+                float totalLateralClearance = leftClearance + rightClearance;
+                if (totalLateralClearance >= 2f * minDoorOpenClearance)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Evaluates the body-to-body lateral door-opening clearance (in meters) between the ego vehicle
+        /// at (<paramref name="carBasePos"/>, <paramref name="carRot"/>) and neighboring parked vehicles ("Car").
+        /// Checks both the ego vehicle's left/right doors and adjacent vehicles' left/right doors.
+        /// Returns the minimum effective door-opening clearance across all active side-by-side doors.
+        /// </summary>
+        public float EvaluateDoorOpeningClearance(
+            Vector3 carBasePos,
+            Quaternion carRot,
+            out float leftDoorClearance,
+            out float rightDoorClearance,
+            out float minNeighborDoorClearance,
+            out float lateralAsymmetry)
+        {
+            const float maxSearchRadius = 7.5f;
+            leftDoorClearance = maxSearchRadius;
+            rightDoorClearance = maxSearchRadius;
+            minNeighborDoorClearance = maxSearchRadius;
+            lateralAsymmetry = 0f;
+
+            Vector3 egoCenter = carBasePos + carRot * new Vector3(bodyCenterLocalOffset.x, Mathf.Max(0.65f, bodyCenterLocalOffset.y), bodyCenterLocalOffset.z);
+            Vector3 egoFwd = carRot * Vector3.forward;
+            Vector3 egoRight = carRot * Vector3.right;
+            float egoHalfW = carWidth * 0.5f;
+            float egoHalfL = carLength * 0.5f;
+
+            Transform envRoot = transform.parent != null ? transform.parent : transform.root;
+            int hitCount = Physics.OverlapSphereNonAlloc(egoCenter, maxSearchRadius, overlapBuffer, ~0, QueryTriggerInteraction.Ignore);
+
+            bool hasLeftNeighbor = false;
+            bool hasRightNeighbor = false;
+
+            for (int i = 0; i < hitCount; i++)
+            {
+                Collider col = overlapBuffer[i];
+                if (col == null || col.isTrigger || col.transform.IsChildOf(transform))
+                {
+                    continue;
+                }
+
+                if (envRoot != null && envRoot != transform && !col.transform.IsChildOf(envRoot))
+                {
+                    continue;
+                }
+
+                bool isObstacleCar = col.CompareTag("Car") ||
+                                     (col.transform.parent != null && col.transform.parent.CompareTag("Car"));
+                if (!isObstacleCar)
+                {
+                    continue;
+                }
+
+                if (!TryGetCarColliderFootprint(col, out Vector3 nCenter, out Vector3 nFwd, out Vector3 nRight, out float nHalfW, out float nHalfL))
+                {
+                    continue;
+                }
+
+                Vector3 delta = nCenter - egoCenter;
+                delta.y = 0f;
+
+                // 1. Check clearance in the ego vehicle's lateral/longitudinal frame (ego doors opening toward neighbor)
+                float projLongEgo = Vector3.Dot(delta, egoFwd);
+                float projLatEgo = Vector3.Dot(delta, egoRight);
+                float nHalfWInEgo = nHalfW * Mathf.Abs(Vector3.Dot(nRight, egoRight)) + nHalfL * Mathf.Abs(Vector3.Dot(nFwd, egoRight));
+                float nHalfLInEgo = nHalfW * Mathf.Abs(Vector3.Dot(nRight, egoFwd)) + nHalfL * Mathf.Abs(Vector3.Dot(nFwd, egoFwd));
+
+                // Side-by-side longitudinal overlap where opening the ego car's door can hit the neighbor car
+                if (Mathf.Abs(projLongEgo) < (egoHalfL + nHalfLInEgo - 0.25f))
+                {
+                    float sideGap = Mathf.Abs(projLatEgo) - (egoHalfW + nHalfWInEgo);
+                    if (projLatEgo < 0f)
+                    {
+                        if (sideGap < leftDoorClearance)
+                        {
+                            leftDoorClearance = sideGap;
+                            hasLeftNeighbor = true;
+                        }
+                    }
+                    else
+                    {
+                        if (sideGap < rightDoorClearance)
+                        {
+                            rightDoorClearance = sideGap;
+                            hasRightNeighbor = true;
+                        }
+                    }
+                }
+
+                // 2. Check clearance in the neighboring car's lateral/longitudinal frame (neighbor's doors opening toward ego car)
+                float projLongNeighbor = Vector3.Dot(-delta, nFwd);
+                float projLatNeighbor = Vector3.Dot(-delta, nRight);
+                float egoHalfWInNeighbor = egoHalfW * Mathf.Abs(Vector3.Dot(egoRight, nRight)) + egoHalfL * Mathf.Abs(Vector3.Dot(egoFwd, nRight));
+                float egoHalfLInNeighbor = egoHalfW * Mathf.Abs(Vector3.Dot(egoRight, nFwd)) + egoHalfL * Mathf.Abs(Vector3.Dot(egoFwd, nFwd));
+
+                if (Mathf.Abs(projLongNeighbor) < (nHalfL + egoHalfLInNeighbor - 0.25f))
+                {
+                    float neighborDoorGap = Mathf.Abs(projLatNeighbor) - (nHalfW + egoHalfWInNeighbor);
+                    if (neighborDoorGap < minNeighborDoorClearance)
+                    {
+                        minNeighborDoorClearance = neighborDoorGap;
+                    }
+                }
+            }
+
+            if (hasLeftNeighbor && hasRightNeighbor)
+            {
+                lateralAsymmetry = Mathf.Abs(rightDoorClearance - leftDoorClearance);
+            }
+            else if (hasLeftNeighbor && leftDoorClearance < comfortableDoorOpenClearance)
+            {
+                lateralAsymmetry = comfortableDoorOpenClearance - leftDoorClearance;
+            }
+            else if (hasRightNeighbor && rightDoorClearance < comfortableDoorOpenClearance)
+            {
+                lateralAsymmetry = comfortableDoorOpenClearance - rightDoorClearance;
+            }
+
+            float minEgoDoorClearance = Mathf.Min(leftDoorClearance, rightDoorClearance);
+            return Mathf.Min(minEgoDoorClearance, minNeighborDoorClearance);
+        }
+
+        private Vector3 AdjustGoalForDoorClearance(Vector3 rawGoalPos, Quaternion goalRot, float groundY)
+        {
+            Vector3 candidateGoal = new Vector3(rawGoalPos.x, groundY, rawGoalPos.z);
+            float goalYaw = NormalizeAngle360(goalRot.eulerAngles.y);
+            Quaternion alignedRot = Quaternion.Euler(0f, goalYaw, 0f);
+
+            EvaluateDoorOpeningClearance(
+                candidateGoal,
+                alignedRot,
+                out float leftClearance,
+                out float rightClearance,
+                out _,
+                out _);
+
+            Vector3 goalRight = alignedRot * Vector3.right;
+            float lateralShift = 0f;
+
+            bool hasLeft = leftClearance < 5.0f;
+            bool hasRight = rightClearance < 5.0f;
+
+            if (hasLeft && hasRight)
+            {
+                // Center symmetrically between left and right neighboring cars to maximize door-opening clearance on both sides
+                lateralShift = 0.5f * (rightClearance - leftClearance);
+                lateralShift = Mathf.Clamp(lateralShift, -0.65f, 0.65f);
+            }
+            else if (hasLeft && leftClearance < comfortableDoorOpenClearance)
+            {
+                lateralShift = Mathf.Clamp(comfortableDoorOpenClearance - leftClearance, 0f, 0.65f);
+            }
+            else if (hasRight && rightClearance < comfortableDoorOpenClearance)
+            {
+                lateralShift = -Mathf.Clamp(comfortableDoorOpenClearance - rightClearance, 0f, 0.65f);
+            }
+
+            if (Mathf.Abs(lateralShift) > 0.01f)
+            {
+                Vector3 shiftedGoal = candidateGoal + goalRight * lateralShift;
+                if (!IsCollision(shiftedGoal, goalYaw))
+                {
+                    candidateGoal = shiftedGoal;
+                }
+            }
+
+            return new Vector3(candidateGoal.x, rawGoalPos.y, candidateGoal.z);
+        }
+
+        private float ComputeDoorClearanceStepPenalty(Vector3 carBasePos, float yawDeg)
+        {
+            Quaternion rot = Quaternion.Euler(0f, yawDeg, 0f);
+            float minClearance = EvaluateDoorOpeningClearance(
+                carBasePos,
+                rot,
+                out float leftClearance,
+                out float rightClearance,
+                out _,
+                out _);
+
+            float targetClearance = Mathf.Max(0.2f, comfortableDoorOpenClearance);
+            float penalty = 0f;
+
+            if (minClearance < targetClearance)
+            {
+                float deficitRatio = Mathf.Clamp01((targetClearance - minClearance) / targetClearance);
+                penalty += stepSize * doorClearancePenaltyWeight * deficitRatio * deficitRatio;
+
+                // Extra penalty if below hard minimum door-opening clearance
+                if (minClearance < minDoorOpenClearance)
+                {
+                    float blockRatio = Mathf.Clamp01((minDoorOpenClearance - minClearance) / Mathf.Max(0.1f, minDoorOpenClearance));
+                    penalty += stepSize * doorClearancePenaltyWeight * 1.5f * blockRatio;
+                }
+            }
+
+            // Small symmetry penalty when between two neighboring cars to guide the trajectory along the bay centerline
+            if (leftClearance < 3.5f && rightClearance < 3.5f)
+            {
+                float diff = Mathf.Abs(rightClearance - leftClearance);
+                float symRatio = Mathf.Clamp01(diff / targetClearance);
+                penalty += stepSize * 0.25f * doorClearancePenaltyWeight * symRatio;
+            }
+
+            return penalty;
+        }
+
+        private static bool TryGetCarColliderFootprint(
+            Collider col,
+            out Vector3 worldCenter,
+            out Vector3 forwardAxis,
+            out Vector3 rightAxis,
+            out float halfWidth,
+            out float halfLength)
+        {
+            if (col is BoxCollider box)
+            {
+                Transform t = box.transform;
+                Vector3 lossy = t.lossyScale;
+                float sx = Mathf.Abs(box.size.x * lossy.x);
+                float sz = Mathf.Abs(box.size.z * lossy.z);
+                if (sx < 0.8f || sz < 2.0f)
+                {
+                    worldCenter = Vector3.zero;
+                    forwardAxis = Vector3.forward;
+                    rightAxis = Vector3.right;
+                    halfWidth = 0f;
+                    halfLength = 0f;
+                    return false;
+                }
+
+                worldCenter = t.TransformPoint(box.center);
+                forwardAxis = Vector3.ProjectOnPlane(t.forward, Vector3.up).normalized;
+                if (forwardAxis.sqrMagnitude < 1e-4f)
+                {
+                    forwardAxis = Vector3.forward;
+                }
+                rightAxis = Vector3.Cross(Vector3.up, forwardAxis).normalized;
+                halfWidth = sx * 0.5f;
+                halfLength = sz * 0.5f;
+                return true;
+            }
+
+            Bounds b = col.bounds;
+            if (b.size.x < 0.8f && b.size.z < 0.8f)
+            {
+                worldCenter = Vector3.zero;
+                forwardAxis = Vector3.forward;
+                rightAxis = Vector3.right;
+                halfWidth = 0f;
+                halfLength = 0f;
+                return false;
+            }
+
+            worldCenter = b.center;
+            forwardAxis = Vector3.ProjectOnPlane(col.transform.forward, Vector3.up).normalized;
+            if (forwardAxis.sqrMagnitude < 1e-4f)
+            {
+                forwardAxis = Vector3.forward;
+            }
+            rightAxis = Vector3.Cross(Vector3.up, forwardAxis).normalized;
+            halfWidth = Mathf.Min(b.extents.x, b.extents.z);
+            halfLength = Mathf.Max(b.extents.x, b.extents.z);
+            return true;
         }
 
         private bool IsCollision(Vector3 carBasePos, float yawDeg)
@@ -665,7 +991,7 @@ namespace UnityStandardAssets.Vehicles.Car
                 bool isObstacleCar = col.CompareTag("Car") ||
                                      (col.transform.parent != null && col.transform.parent.CompareTag("Car"));
                 bool isWall = col.CompareTag("Wall");
-                bool isRaisedKerb = col.CompareTag("Kerb") && col.bounds.max.y > roadTopLimitY;
+                bool isRaisedKerb = string.Equals(col.gameObject.tag, "Kerb", System.StringComparison.Ordinal) && col.bounds.max.y > roadTopLimitY;
                 bool isObstacleLayer = obstaclesLayer >= 0 && col.gameObject.layer == obstaclesLayer;
 
                 if (isObstacleCar || isWall || isRaisedKerb || isObstacleLayer)
@@ -760,6 +1086,17 @@ namespace UnityStandardAssets.Vehicles.Car
 #if UNITY_EDITOR
         private void OnDrawGizmos()
         {
+            CarAgent agent90 = GetComponent<CarAgent>();
+            if (agent90 != null && (!agent90.useHybridAStar || !agent90.visualizeHybridAStarPath))
+            {
+                return;
+            }
+            CarAgentParallel agentParallel = GetComponent<CarAgentParallel>();
+            if (agentParallel != null && (!agentParallel.useHybridAStar || !agentParallel.visualizeHybridAStarPath))
+            {
+                return;
+            }
+
             if (!visualizePathInEditor || currentPath == null || currentPath.Count == 0)
             {
                 return;
@@ -805,6 +1142,10 @@ namespace UnityStandardAssets.Vehicles.Car
                     {
                         DrawFourWheelsGizmo(wp);
                     }
+                    if (visualizeDoorClearanceZones && i == count - 1)
+                    {
+                        DrawDoorClearanceWingsGizmo(wp);
+                    }
                 }
             }
 
@@ -849,6 +1190,23 @@ namespace UnityStandardAssets.Vehicles.Car
             Gizmos.DrawLine(arrowStart, arrowTip);
             Gizmos.DrawLine(arrowTip, arrowLeft);
             Gizmos.DrawLine(arrowTip, arrowRight);
+        }
+
+        private void DrawDoorClearanceWingsGizmo(HybridPathWaypoint wp)
+        {
+            float doorSpanZ = Mathf.Min(1.75f, carLength * 0.45f);
+            float wingWidth = Mathf.Max(0.25f, comfortableDoorOpenClearance);
+            float halfCarW = carWidth * 0.5f;
+
+            Gizmos.matrix = Matrix4x4.TRS(wp.position, wp.rotation, Vector3.one);
+            Gizmos.color = new Color(0.15f, 0.85f, 1.0f, 0.55f);
+
+            Vector3 leftDoorZoneCenter = new Vector3(bodyCenterLocalOffset.x - halfCarW - wingWidth * 0.5f, 0.55f, bodyCenterLocalOffset.z + 0.1f);
+            Vector3 rightDoorZoneCenter = new Vector3(bodyCenterLocalOffset.x + halfCarW + wingWidth * 0.5f, 0.55f, bodyCenterLocalOffset.z + 0.1f);
+            Vector3 doorZoneSize = new Vector3(wingWidth, 0.65f, doorSpanZ);
+
+            Gizmos.DrawWireCube(leftDoorZoneCenter, doorZoneSize);
+            Gizmos.DrawWireCube(rightDoorZoneCenter, doorZoneSize);
         }
 
         private void DrawFourWheelsGizmo(HybridPathWaypoint wp)

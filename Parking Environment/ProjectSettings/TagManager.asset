@@ -6,6 +6,7 @@ TagManager:
   tags:
   - Wall
   - Car
+  - Kerb
   layers:
   - Default
   - TransparentFX

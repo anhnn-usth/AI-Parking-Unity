@@ -39,9 +39,17 @@ namespace UnityStandardAssets.Vehicles.Car
         [SerializeField] private float m_BrakeTorque;
         [SerializeField] private float m_engineBrakeTorque = 100;
 
+        [Header("Physical Steering Rack Rate-Limiting & Smoothing")]
+        [SerializeField] private bool m_EnableSteeringSmoothing = true;
+        [Tooltip("Maximum physical front-wheel steering angular speed in degrees per second (e.g., 100 deg/s takes 0.4s from center to 40 deg full lock).")]
+        [SerializeField] private float m_SteeringRateDegPerSec = 100f;
+        [Tooltip("Low-pass exponential smoothing factor applied to target steering inputs before rate limiting (lower = smoother, 1 = no low-pass filter).")]
+        [Range(0.05f, 1f)] [SerializeField] private float m_SteeringSmoothingFactor = 0.25f;
+
         private Quaternion[] m_WheelMeshLocalRotations;
         private Vector3 m_Prevpos, m_Pos;
         private float m_SteerAngle;
+        private float m_CurrentSteerInput;
         private int m_GearNum;
         private float m_GearFactor;
         private float m_OldRotation;
@@ -191,9 +199,23 @@ namespace UnityStandardAssets.Vehicles.Car
             BrakeInput = footbrake = -1*Mathf.Clamp(footbrake, -1, 0);
             handbrake = Mathf.Clamp(handbrake, 0, 1);
 
-            //Set the steer on the front wheels.
+            //Set the steer on the front wheels with physical steering-rack rate limiting and low-pass smoothing.
             //Assuming that wheels 0 and 1 are the front wheels.
-            m_SteerAngle = steering*m_MaximumSteerAngle;
+            if (m_EnableSteeringSmoothing)
+            {
+                float maxSteerAngle = MaxSteeringAngle;
+                float rateDegPerSec = m_SteeringRateDegPerSec > 0f ? m_SteeringRateDegPerSec : 100f;
+                float maxNormalizedDelta = (rateDegPerSec / Mathf.Max(1f, maxSteerAngle)) * Time.fixedDeltaTime;
+                float smoothAlpha = m_SteeringSmoothingFactor > 0f ? Mathf.Clamp01(m_SteeringSmoothingFactor) : 0.25f;
+                float filteredTarget = Mathf.Lerp(m_CurrentSteerInput, steering, smoothAlpha);
+                m_CurrentSteerInput = Mathf.MoveTowards(m_CurrentSteerInput, filteredTarget, maxNormalizedDelta);
+            }
+            else
+            {
+                m_CurrentSteerInput = steering;
+            }
+
+            m_SteerAngle = m_CurrentSteerInput * m_MaximumSteerAngle;
             m_WheelColliders[0].steerAngle = m_SteerAngle;
             m_WheelColliders[1].steerAngle = m_SteerAngle;
 
@@ -213,6 +235,18 @@ namespace UnityStandardAssets.Vehicles.Car
 
             CalculateRevs();
             GearChanging();
+        }
+
+        public void ResetSteering()
+        {
+            m_CurrentSteerInput = 0f;
+            m_SteerAngle = 0f;
+            m_OldRotation = transform.eulerAngles.y;
+            if (m_WheelColliders != null && m_WheelColliders.Length >= 2)
+            {
+                if (m_WheelColliders[0] != null) m_WheelColliders[0].steerAngle = 0f;
+                if (m_WheelColliders[1] != null) m_WheelColliders[1].steerAngle = 0f;
+            }
         }
 
 

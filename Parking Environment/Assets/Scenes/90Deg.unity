@@ -4181,19 +4181,31 @@ PrefabInstance:
       objectReference: {fileID: 0}
     - target: {fileID: 2573131914687906485, guid: cd21f03e90f506a4da9a98f1e4df287a, type: 3}
       propertyPath: cameraWidth
-      value: 200
+      value: 64
       objectReference: {fileID: 0}
     - target: {fileID: 2573131914687906485, guid: cd21f03e90f506a4da9a98f1e4df287a, type: 3}
       propertyPath: cameraHeight
-      value: 200
+      value: 64
+      objectReference: {fileID: 0}
+    - target: {fileID: 2573131914687906485, guid: cd21f03e90f506a4da9a98f1e4df287a, type: 3}
+      propertyPath: useHybridAStar
+      value: 0
       objectReference: {fileID: 0}
     - target: {fileID: 2573131914687906485, guid: cd21f03e90f506a4da9a98f1e4df287a, type: 3}
       propertyPath: useLidarSensor
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 2573131914687906485, guid: cd21f03e90f506a4da9a98f1e4df287a, type: 3}
+      propertyPath: useGpuRgbCameras
       value: 1
       objectReference: {fileID: 0}
     - target: {fileID: 2573131914687906485, guid: cd21f03e90f506a4da9a98f1e4df287a, type: 3}
       propertyPath: carCameras.Array.size
       value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 2573131914687906485, guid: cd21f03e90f506a4da9a98f1e4df287a, type: 3}
+      propertyPath: showRgbSurroundViewer
+      value: 1
       objectReference: {fileID: 0}
     - target: {fileID: 2573131914687906485, guid: cd21f03e90f506a4da9a98f1e4df287a, type: 3}
       propertyPath: 'carCameras.Array.data[0]'

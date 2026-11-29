@@ -758,8 +758,16 @@ PrefabInstance:
       value: 0
       objectReference: {fileID: 0}
     - target: {fileID: 2395270261977727232, guid: d9923927e1c603c47a1d82993ff8f129, type: 3}
+      propertyPath: useHybridAStar
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 2395270261977727232, guid: d9923927e1c603c47a1d82993ff8f129, type: 3}
+      propertyPath: useLidarSensor
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 2395270261977727232, guid: d9923927e1c603c47a1d82993ff8f129, type: 3}
       propertyPath: cameraGrayScale
-      value: 1
+      value: 0
       objectReference: {fileID: 0}
     - target: {fileID: 2395270261977727232, guid: d9923927e1c603c47a1d82993ff8f129, type: 3}
       propertyPath: carCameras.Array.size

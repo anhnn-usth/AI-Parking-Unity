@@ -3,13 +3,14 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 using Unity.MLAgents;
+using Unity.MLAgents.Sensors;
 
 namespace UnityStandardAssets.Vehicles.Car
 {
     /// <summary>
-    /// Camera-Based 3D LiDAR sensor for the ego car.
-    /// Emulates a multi-channel 3D LiDAR using standard Unity Cameras and 3D radial depth rendering,
-    /// outputting 3D Point Cloud (x, y, z) coordinates for every laser beam in the ego car's local 3D frame.
+    /// Surround 8-Camera GPU RGB Atlas Sensor &amp; 3D LiDAR Sensor for the ego car.
+    /// In GPU RGB mode (default), renders all 8 surround cameras at 64x64 RGB into a shared 256x128 (4x2 grid)
+    /// GPU RenderTexture atlas exposed via SurroundRgbAtlasSensorComponent for multi-view CNN training.
     /// </summary>
     public class CameraBasedLidarSensor : MonoBehaviour
     {
@@ -27,8 +28,36 @@ namespace UnityStandardAssets.Vehicles.Car
             PhysicsRaycast = 1
         }
 
+        [Header("8-Camera GPU RGB Surround Atlas Settings")]
+        [Tooltip("Enable true GPU RGB rendering across all 8 surround cameras into a shared 4x2 (256x128) RGB Atlas sensor.")]
+        public bool useGpuRgbCameras = true;
+
+        [Tooltip("Horizontal resolution in pixels per individual surround RGB camera (64x64 per camera -> 256x128 4x2 atlas).")]
+        [Range(16, 256)]
+        public int rgbCameraWidth = 64;
+
+        [Tooltip("Vertical resolution in pixels per individual surround RGB camera (64x64 per camera -> 256x128 4x2 atlas).")]
+        [Range(16, 256)]
+        public int rgbCameraHeight = 64;
+
+        [Tooltip("Number of columns in the stitched GPU RGB camera atlas (4 columns x 2 rows = 8 cameras).")]
+        public int rgbAtlasColumns = 4;
+
+        [Tooltip("Number of rows in the stitched GPU RGB camera atlas (4 columns x 2 rows = 8 cameras).")]
+        public int rgbAtlasRows = 2;
+
+        [Tooltip("Vertical field of view in degrees for each 64x64 GPU RGB surround camera.")]
+        [Range(30f, 120f)]
+        public float rgbVerticalFov = 75f;
+
+        [Tooltip("Compression format used when streaming the 8-camera RGB atlas to Python (PNG recommended).")]
+        public SensorCompressionType rgbCompressionType = SensorCompressionType.PNG;
+
+        [Tooltip("Display the live 8-Camera GPU RGB Surround View HUD in the Unity Editor Game View.")]
+        public bool showRgbSurroundViewer = true;
+
         [Header("3D LiDAR Camera Rig")]
-        [Tooltip("Cameras forming the 360° 3D LiDAR rig (defaults to the 8 surround cameras under Self_driving_cameras).")]
+        [Tooltip("Cameras forming the 360° 8-camera surround rig (defaults to the 8 surround cameras under Self_driving_cameras).")]
         public Camera[] lidarCameras;
 
         [Header("3D Scan Pattern & Geometry")]
@@ -38,7 +67,7 @@ namespace UnityStandardAssets.Vehicles.Car
 
         [Tooltip("Number of vertical laser channels (elevation layers) per camera for 3D scanning.")]
         [Range(2, 64)]
-        public int verticalChannels = 4;
+        public int verticalChannels = 16;
 
         [Tooltip("Horizontal field of view in degrees per camera.")]
         [Range(10f, 160f)]
@@ -46,7 +75,7 @@ namespace UnityStandardAssets.Vehicles.Car
 
         [Tooltip("Minimum vertical elevation angle in degrees.")]
         [Range(-60f, 0f)]
-        public float minVerticalAngle = -10f;
+        public float minVerticalAngle = -30f;
 
         [Tooltip("Maximum vertical elevation angle in degrees.")]
         [Range(0f, 60f)]
@@ -56,9 +85,9 @@ namespace UnityStandardAssets.Vehicles.Car
         [Tooltip("Exclude flat ground Plane and non-solid trigger objects (such as the green Target parking zone) from 3D LiDAR obstacle returns.")]
         public bool ignoreGroundAndTriggers = true;
 
-        [Tooltip("Height threshold (in meters relative to ego car base) below which hits are filtered as road surface.")]
+        [Tooltip("Height threshold (in meters above the flat road surface) below which hits are filtered as road surface.")]
         [Range(-0.2f, 0.5f)]
-        public float groundHeightThreshold = 0.15f;
+        public float groundHeightThreshold = 0.05f;
 
         [Header("Range & Timing")]
         [Tooltip("Minimum 3D detection range in meters (near clip plane).")]
@@ -109,6 +138,22 @@ namespace UnityStandardAssets.Vehicles.Car
         private Texture2D readbackTexture;
         private bool useRFloatTexture;
 
+        private RenderTexture rgbAtlasRenderTexture;
+        private Texture2D rgbAtlasReadbackTexture;
+        private SurroundRgbAtlasSensorComponent rgbSensorComponent;
+        private int lastRgbCaptureFrame = -1;
+        private static readonly string[] SurroundCameraLabels = new string[]
+        {
+            "Cam 0: LR (-115°)",
+            "Cam 1: LM (-90°)",
+            "Cam 2: LF (-65°)",
+            "Cam 3: F (0°)",
+            "Cam 4: RF (+65°)",
+            "Cam 5: RM (+90°)",
+            "Cam 6: RR (+115°)",
+            "Cam 7: R (180°)"
+        };
+
         private float[] normalizedRanges;
         private float[] observationBuffer;
         private Vector3[] localPointCloudXYZ;
@@ -126,6 +171,10 @@ namespace UnityStandardAssets.Vehicles.Car
         private bool[] egoRendererStates;
         private readonly List<Renderer> ignoredSceneRenderers = new List<Renderer>();
         private readonly List<bool> ignoredSceneRendererStates = new List<bool>();
+        private readonly List<Renderer> triggerTargetRenderers = new List<Renderer>();
+        private readonly List<bool> triggerTargetRendererStates = new List<bool>();
+        private float roadSurfaceWorldY;
+        private bool hasRoadSurfaceReference;
 
         private float lastScanTime = -999f;
         private bool isInitialized = false;
@@ -176,9 +225,30 @@ namespace UnityStandardAssets.Vehicles.Car
 
         /// <summary>
         /// Total number of floats written to the ML-Agents VectorSensor per step:
-        /// 3 floats (local X, Y, Z) per exported 3D point (ObservationPointCount * 3).
+        /// 0 when useGpuRgbCameras is true (since observations are sent via SurroundRgbAtlasSensorComponent);
+        /// otherwise 3 floats (local X, Y, Z) per exported 3D point (ObservationPointCount * 3).
         /// </summary>
-        public int ObservationSize => ObservationPointCount * 3;
+        public int ObservationSize => useGpuRgbCameras ? 0 : (ObservationPointCount * 3);
+
+        /// <summary>
+        /// Total width in pixels of the stitched 8-camera GPU RGB atlas (default: 4 * 64 = 256).
+        /// </summary>
+        public int RgbAtlasWidth => Mathf.Max(1, rgbAtlasColumns) * Mathf.Max(16, rgbCameraWidth);
+
+        /// <summary>
+        /// Total height in pixels of the stitched 8-camera GPU RGB atlas (default: 2 * 64 = 128).
+        /// </summary>
+        public int RgbAtlasHeight => Mathf.Max(1, rgbAtlasRows) * Mathf.Max(16, rgbCameraHeight);
+
+        /// <summary>
+        /// Read-only access to the latest 8-camera stitched GPU RGB Texture2D (256x128 RGB24).
+        /// </summary>
+        public Texture2D LatestRgbAtlasTexture => rgbAtlasReadbackTexture;
+
+        /// <summary>
+        /// Read-only access to the 8-camera GPU RGB RenderTexture atlas (256x128).
+        /// </summary>
+        public RenderTexture RgbAtlasRenderTexture => rgbAtlasRenderTexture;
 
         /// <summary>
         /// Read-only access to the latest normalized radial range values [0, 1] for each 3D beam.
@@ -244,7 +314,15 @@ namespace UnityStandardAssets.Vehicles.Car
 
             AllocateBuffers();
             lastScanTime = -999f;
+            lastRgbCaptureFrame = -1;
             isInitialized = true;
+
+            if (useGpuRgbCameras)
+            {
+                AttachOrUpdateRgbSensorComponent();
+                CaptureRgbAtlas(forceImmediate: true);
+            }
+
             UpdatePrimaryVisualSensor();
         }
 
@@ -254,6 +332,7 @@ namespace UnityStandardAssets.Vehicles.Car
         /// </summary>
         public void ResetSensor()
         {
+            lastRgbCaptureFrame = -1;
             if (rotationFrequencyHz > 0f)
             {
                 lastScanTime = Time.time - (1f / rotationFrequencyHz) + UnityEngine.Random.Range(0f, 0.02f);
@@ -262,17 +341,32 @@ namespace UnityStandardAssets.Vehicles.Car
             {
                 lastScanTime = -999f;
             }
+
+            if (useGpuRgbCameras && isInitialized)
+            {
+                CaptureRgbAtlas(forceImmediate: true);
+            }
         }
 
         /// <summary>
-        /// Performs or retrieves the current 3D LiDAR scan and returns the flattened 3D point cloud (x, y, z) float array
-        /// of length TotalBeamCount * 3 for the ML-Agents VectorSensor.
+        /// Performs or retrieves the current 3D LiDAR scan (or triggers the 8-camera GPU RGB atlas capture)
+        /// and returns the observation float array for the ML-Agents VectorSensor.
         /// </summary>
         public float[] Perceive()
         {
             if (!isInitialized)
             {
                 Initialize();
+            }
+
+            if (useGpuRgbCameras)
+            {
+                CaptureRgbAtlas(forceImmediate: false);
+                if (observationBuffer == null || observationBuffer.Length != 0)
+                {
+                    observationBuffer = Array.Empty<float>();
+                }
+                return observationBuffer;
             }
 
             int expectedBeams = TotalBeamCount;
@@ -294,6 +388,167 @@ namespace UnityStandardAssets.Vehicles.Car
             }
 
             return observationBuffer;
+        }
+
+        private void AttachOrUpdateRgbSensorComponent()
+        {
+            if (!useGpuRgbCameras)
+            {
+                return;
+            }
+
+            if (rgbSensorComponent == null)
+            {
+                rgbSensorComponent = GetComponent<SurroundRgbAtlasSensorComponent>();
+            }
+            if (rgbSensorComponent == null)
+            {
+                rgbSensorComponent = gameObject.AddComponent<SurroundRgbAtlasSensorComponent>();
+            }
+
+            rgbSensorComponent.BindSensor(this, "SurroundRgbAtlas", rgbCompressionType);
+        }
+
+        /// <summary>
+        /// Renders all 8 surround cameras at 64x64 RGB into the shared 256x128 (4x2 grid) GPU RenderTexture atlas
+        /// and reads the stitched RGB image into <see cref="rgbAtlasReadbackTexture"/>.
+        /// </summary>
+        public Texture2D CaptureRgbAtlas(bool forceImmediate = false)
+        {
+            if (!isInitialized)
+            {
+                Initialize();
+            }
+
+            if (lidarCameras == null || lidarCameras.Length == 0)
+            {
+                return rgbAtlasReadbackTexture;
+            }
+
+            int atlasW = RgbAtlasWidth;
+            int atlasH = RgbAtlasHeight;
+            if (rgbAtlasRenderTexture == null || rgbAtlasRenderTexture.width != atlasW || rgbAtlasRenderTexture.height != atlasH ||
+                rgbAtlasReadbackTexture == null || rgbAtlasReadbackTexture.width != atlasW || rgbAtlasReadbackTexture.height != atlasH)
+            {
+                ConfigureCameras();
+                AllocateBuffers();
+            }
+
+            if (!forceImmediate && lastRgbCaptureFrame == Time.frameCount)
+            {
+                return rgbAtlasReadbackTexture;
+            }
+
+            lastRgbCaptureFrame = Time.frameCount;
+
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+            {
+                return rgbAtlasReadbackTexture;
+            }
+
+            int cols = Mathf.Max(1, rgbAtlasColumns);
+            int rows = Mathf.Max(1, rgbAtlasRows);
+            float tileW = 1f / cols;
+            float tileH = 1f / rows;
+            float aspect = (float)Mathf.Max(16, rgbCameraWidth) / Mathf.Max(16, rgbCameraHeight);
+            float pitchCenterDeg = 0.5f * (minVerticalAngle + maxVerticalAngle);
+
+            RenderTexture previousActive = RenderTexture.active;
+
+            SetEgoRenderersOnlyEnabled(false);
+            try
+            {
+                int camCount = lidarCameras.Length;
+                for (int i = 0; i < camCount; i++)
+                {
+                    Camera cam = lidarCameras[i];
+                    if (cam == null)
+                    {
+                        continue;
+                    }
+
+                    int col = i % cols;
+                    int rowFromTop = (i / cols) % rows;
+                    float rectX = col * tileW;
+                    float rectY = (rows - 1 - rowFromTop) * tileH;
+
+                    Vector3 localEuler = cam.transform.localEulerAngles;
+                    cam.transform.localRotation = Quaternion.Euler(-pitchCenterDeg, localEuler.y, 0f);
+
+                    RenderTexture prevTarget = cam.targetTexture;
+                    Rect prevRect = cam.rect;
+
+                    cam.targetTexture = rgbAtlasRenderTexture;
+                    cam.rect = new Rect(rectX, rectY, tileW, tileH);
+                    cam.fieldOfView = rgbVerticalFov;
+                    cam.aspect = aspect;
+                    cam.nearClipPlane = minRange;
+                    cam.farClipPlane = Mathf.Max(maxRange, 35f);
+                    cam.clearFlags = CameraClearFlags.SolidColor;
+                    cam.backgroundColor = new Color(0.53f, 0.75f, 0.92f, 1f);
+                    cam.Render();
+
+                    cam.targetTexture = prevTarget;
+                    cam.rect = prevRect;
+                }
+            }
+            finally
+            {
+                SetEgoRenderersOnlyEnabled(true);
+            }
+
+            RenderTexture.active = rgbAtlasRenderTexture;
+            rgbAtlasReadbackTexture.ReadPixels(new Rect(0, 0, atlasW, atlasH), 0, 0, false);
+            rgbAtlasReadbackTexture.Apply(false, false);
+            RenderTexture.active = previousActive;
+
+            return rgbAtlasReadbackTexture;
+        }
+
+        private void SetEgoRenderersOnlyEnabled(bool enabledState)
+        {
+            if (egoRenderers != null)
+            {
+                for (int i = 0; i < egoRenderers.Length; i++)
+                {
+                    Renderer r = egoRenderers[i];
+                    if (r == null)
+                    {
+                        continue;
+                    }
+
+                    if (!enabledState)
+                    {
+                        egoRendererStates[i] = r.enabled;
+                        r.enabled = false;
+                    }
+                    else
+                    {
+                        r.enabled = egoRendererStates[i];
+                    }
+                }
+            }
+
+            // Also hide the green "Finish" Target parking marker (and any non-solid trigger visual)
+            // from the 8 GPU RGB cameras while keeping it visible in the Editor Main Camera and keeping its Collider active.
+            for (int i = 0; i < triggerTargetRenderers.Count; i++)
+            {
+                Renderer r = triggerTargetRenderers[i];
+                if (r == null)
+                {
+                    continue;
+                }
+
+                if (!enabledState)
+                {
+                    triggerTargetRendererStates[i] = r.enabled;
+                    r.enabled = false;
+                }
+                else
+                {
+                    r.enabled = triggerTargetRendererStates[i];
+                }
+            }
         }
 
         private Camera[] FindRigCameras()
@@ -435,19 +690,32 @@ namespace UnityStandardAssets.Vehicles.Car
                 return;
             }
 
+            rgbCameraWidth = Mathf.Clamp(rgbCameraWidth, 16, 256);
+            rgbCameraHeight = Mathf.Clamp(rgbCameraHeight, 16, 256);
+            rgbAtlasColumns = Mathf.Max(1, rgbAtlasColumns);
+            rgbAtlasRows = Mathf.Max(1, rgbAtlasRows);
+
             horizontalSamplesPerCamera = Mathf.Max(1, horizontalSamplesPerCamera);
-            verticalChannels = Mathf.Max(2, verticalChannels);
+            verticalChannels = Mathf.Max(16, verticalChannels);
+            minVerticalAngle = Mathf.Min(minVerticalAngle, -30f);
+            groundHeightThreshold = Mathf.Min(groundHeightThreshold, 0.05f);
             minRange = Mathf.Max(0.05f, minRange);
             maxRange = Mathf.Max(minRange + 0.1f, maxRange);
 
-            float verticalFov = Mathf.Clamp(maxVerticalAngle - minVerticalAngle, 1f, 150f);
+            float verticalFov = useGpuRgbCameras
+                ? Mathf.Clamp(rgbVerticalFov, 30f, 120f)
+                : Mathf.Clamp(maxVerticalAngle - minVerticalAngle, 1f, 150f);
             float pitchCenterDeg = 0.5f * (minVerticalAngle + maxVerticalAngle);
             float halfHFovRad = horizontalFov * 0.5f * Mathf.Deg2Rad;
             float halfVFovRad = verticalFov * 0.5f * Mathf.Deg2Rad;
-            float aspect = Mathf.Tan(halfHFovRad) / Mathf.Max(0.001f, Mathf.Tan(halfVFovRad));
+            float aspect = useGpuRgbCameras
+                ? ((float)rgbCameraWidth / Mathf.Max(1, rgbCameraHeight))
+                : (Mathf.Tan(halfHFovRad) / Mathf.Max(0.001f, Mathf.Tan(halfVFovRad)));
 
             int camCount = lidarCameras.Length;
             float sliceWidth = 1f / camCount;
+            float tileW = 1f / rgbAtlasColumns;
+            float tileH = 1f / rgbAtlasRows;
 
             for (int i = 0; i < camCount; i++)
             {
@@ -463,14 +731,28 @@ namespace UnityStandardAssets.Vehicles.Car
                 cam.enabled = false;
                 cam.orthographic = false;
                 cam.usePhysicalProperties = false;
-                // Each camera renders into its own horizontal slice of the shared 3D LiDAR atlas RenderTexture
-                cam.rect = new Rect(i * sliceWidth, 0f, sliceWidth, 1f);
+
+                if (useGpuRgbCameras)
+                {
+                    int col = i % rgbAtlasColumns;
+                    int rowFromTop = (i / rgbAtlasColumns) % rgbAtlasRows;
+                    cam.rect = new Rect(col * tileW, (rgbAtlasRows - 1 - rowFromTop) * tileH, tileW, tileH);
+                    cam.farClipPlane = Mathf.Max(maxRange, 35f);
+                    cam.clearFlags = CameraClearFlags.SolidColor;
+                    cam.backgroundColor = new Color(0.53f, 0.75f, 0.92f, 1f);
+                }
+                else
+                {
+                    // Each camera renders into its own horizontal slice of the shared 3D LiDAR atlas RenderTexture
+                    cam.rect = new Rect(i * sliceWidth, 0f, sliceWidth, 1f);
+                    cam.farClipPlane = maxRange;
+                    cam.clearFlags = CameraClearFlags.SolidColor;
+                    cam.backgroundColor = Color.white;
+                }
+
                 cam.fieldOfView = verticalFov;
                 cam.aspect = aspect;
                 cam.nearClipPlane = minRange;
-                cam.farClipPlane = maxRange;
-                cam.clearFlags = CameraClearFlags.SolidColor;
-                cam.backgroundColor = Color.white;
                 cam.cullingMask = cullingMask;
                 cam.allowHDR = false;
                 cam.allowMSAA = false;
@@ -507,6 +789,28 @@ namespace UnityStandardAssets.Vehicles.Car
 
             PrecomputeLocalRays();
             ReleaseTextures();
+
+            if (useGpuRgbCameras)
+            {
+                int rgbW = RgbAtlasWidth;
+                int rgbH = RgbAtlasHeight;
+
+                rgbAtlasRenderTexture = new RenderTexture(rgbW, rgbH, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default)
+                {
+                    name = "Surround8CamRgbAtlasRT",
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Clamp,
+                    antiAliasing = 1
+                };
+                rgbAtlasRenderTexture.Create();
+
+                rgbAtlasReadbackTexture = new Texture2D(rgbW, rgbH, TextureFormat.RGB24, false)
+                {
+                    name = "Surround8CamRgbAtlasTex",
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+            }
 
             useRFloatTexture = SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.RFloat);
             RenderTextureFormat rtFormat = useRFloatTexture ? RenderTextureFormat.RFloat : RenderTextureFormat.ARGB32;
@@ -676,7 +980,7 @@ namespace UnityStandardAssets.Vehicles.Car
                         Vector3 worldDir = transform.TransformDirection(localDir);
                         Vector3 worldHit = worldOrigin + worldDir * distanceMeters;
 
-                        if (ignoreGroundAndTriggers && normDist < 0.999f && localHit.y <= groundHeightThreshold)
+                        if (normDist < 0.999f && IsGroundSurfaceHit(worldHit, localHit))
                         {
                             normDist = 1f;
                             distanceMeters = maxRange;
@@ -738,10 +1042,8 @@ namespace UnityStandardAssets.Vehicles.Car
                             if (Physics.Raycast(worldOrigin, worldDir, out RaycastHit hit, maxRange, cullingMask, QueryTriggerInteraction.Ignore))
                             {
                                 Vector3 candidateLocalHit = localOrigin + localDir * hit.distance;
-                                bool isGroundHit = ignoreGroundAndTriggers &&
-                                                   (candidateLocalHit.y <= groundHeightThreshold ||
-                                                    hit.collider.gameObject.name == "Plane" ||
-                                                    hit.collider.CompareTag("Finish"));
+                                Vector3 candidateWorldHit = worldOrigin + worldDir * hit.distance;
+                                bool isGroundHit = IsGroundSurfaceHit(candidateWorldHit, candidateLocalHit, hit.collider);
 
                                 if (!isGroundHit)
                                 {
@@ -853,10 +1155,69 @@ namespace UnityStandardAssets.Vehicles.Car
             }
         }
 
+        private bool IsGroundSurfaceHit(Vector3 worldHit, Vector3 localHit, Collider hitCollider = null)
+        {
+            if (!ignoreGroundAndTriggers)
+            {
+                return false;
+            }
+
+            float threshold = Mathf.Clamp(groundHeightThreshold, 0.01f, 0.08f);
+
+            if (hitCollider != null)
+            {
+                if (hitCollider.gameObject.name == "Plane" || hitCollider.CompareTag("Finish"))
+                {
+                    return true;
+                }
+
+                if (hasRoadSurfaceReference)
+                {
+                    float roadCutoffY = roadSurfaceWorldY + threshold;
+
+                    // Ignore flat road surface colliders (such as the center road BoxCollider on long_road_two_pavement)
+                    if (hitCollider.bounds.max.y <= roadCutoffY)
+                    {
+                        return true;
+                    }
+
+                    // Preserve raised kerb/pavement colliders (whose top surface sits ~0.23m-0.26m above the road)
+                    if (HasTagSafe(hitCollider.gameObject, "Kerb") && hitCollider.bounds.max.y > roadCutoffY)
+                    {
+                        return worldHit.y <= roadSurfaceWorldY + 0.01f;
+                    }
+                }
+            }
+
+            if (hasRoadSurfaceReference)
+            {
+                return worldHit.y <= roadSurfaceWorldY + threshold;
+            }
+
+            return localHit.y <= threshold;
+        }
+
+        private static bool HasTagSafe(GameObject go, string tagName)
+        {
+            return go != null && string.Equals(go.tag, tagName, System.StringComparison.Ordinal);
+        }
+
         private void CacheIgnoredSceneRenderers()
         {
             ignoredSceneRenderers.Clear();
             ignoredSceneRendererStates.Clear();
+            triggerTargetRenderers.Clear();
+            triggerTargetRendererStates.Clear();
+            hasRoadSurfaceReference = false;
+            roadSurfaceWorldY = transform.position.y - 0.04f;
+
+            float bestPlaneDistY = float.MaxValue;
+            float foundPlaneTopY = float.MinValue;
+            bool foundPlane = false;
+
+            float foundKerbRoadTopY = float.MaxValue;
+            bool foundKerbRoad = false;
+            Transform envRoot = transform.root;
 
             Renderer[] allRenderers = FindObjectsByType<Renderer>(FindObjectsInactive.Include, FindObjectsSortMode.None);
             for (int i = 0; i < allRenderers.Length; i++)
@@ -872,11 +1233,71 @@ namespace UnityStandardAssets.Vehicles.Car
                 bool isTriggerVisual = (col != null && col.isTrigger) || go.CompareTag("Finish");
                 bool isGroundPlane = go.name == "Plane";
 
+                if (isTriggerVisual && !isGroundPlane)
+                {
+                    triggerTargetRenderers.Add(r);
+                    triggerTargetRendererStates.Add(r.enabled);
+                }
+
                 if (isTriggerVisual || isGroundPlane)
                 {
                     ignoredSceneRenderers.Add(r);
                     ignoredSceneRendererStates.Add(r.enabled);
                 }
+
+                if (isGroundPlane)
+                {
+                    float topY = col != null ? col.bounds.max.y : r.bounds.max.y;
+                    float distY = Mathf.Abs(topY - transform.position.y);
+                    if (distY < bestPlaneDistY)
+                    {
+                        bestPlaneDistY = distY;
+                        foundPlaneTopY = topY;
+                        foundPlane = true;
+                    }
+                }
+
+                if (HasTagSafe(go, "Kerb") && (envRoot == null || go.transform.root == envRoot))
+                {
+                    Collider[] kerbColliders = go.GetComponents<Collider>();
+                    if (kerbColliders != null && kerbColliders.Length > 1)
+                    {
+                        float minTopY = float.MaxValue;
+                        float maxTopY = float.MinValue;
+                        for (int c = 0; c < kerbColliders.Length; c++)
+                        {
+                            Collider kc = kerbColliders[c];
+                            if (kc != null && !kc.isTrigger)
+                            {
+                                float topY = kc.bounds.max.y;
+                                if (topY < minTopY) minTopY = topY;
+                                if (topY > maxTopY) maxTopY = topY;
+                            }
+                        }
+
+                        if (minTopY < maxTopY - 0.05f)
+                        {
+                            foundKerbRoadTopY = Mathf.Min(foundKerbRoadTopY, minTopY);
+                            foundKerbRoad = true;
+                        }
+                    }
+                }
+            }
+
+            if (foundPlane && foundKerbRoad)
+            {
+                roadSurfaceWorldY = Mathf.Max(foundPlaneTopY, foundKerbRoadTopY);
+                hasRoadSurfaceReference = true;
+            }
+            else if (foundPlane)
+            {
+                roadSurfaceWorldY = foundPlaneTopY;
+                hasRoadSurfaceReference = true;
+            }
+            else if (foundKerbRoad)
+            {
+                roadSurfaceWorldY = foundKerbRoadTopY;
+                hasRoadSurfaceReference = true;
             }
         }
 
@@ -966,6 +1387,19 @@ namespace UnityStandardAssets.Vehicles.Car
 
         private void ReleaseTextures()
         {
+            if (rgbAtlasRenderTexture != null)
+            {
+                rgbAtlasRenderTexture.Release();
+                Destroy(rgbAtlasRenderTexture);
+                rgbAtlasRenderTexture = null;
+            }
+
+            if (rgbAtlasReadbackTexture != null)
+            {
+                Destroy(rgbAtlasReadbackTexture);
+                rgbAtlasReadbackTexture = null;
+            }
+
             if (scanRenderTexture != null)
             {
                 scanRenderTexture.Release();
@@ -1161,6 +1595,15 @@ namespace UnityStandardAssets.Vehicles.Car
                 return;
             }
 
+            if (useGpuRgbCameras)
+            {
+                if (showRgbSurroundViewer && lastRgbCaptureFrame != Time.frameCount)
+                {
+                    CaptureRgbAtlas(forceImmediate: false);
+                }
+                return;
+            }
+
             // Only trigger a fallback Perceive() from LateUpdate when CollectObservations() is not actively polling
             // (e.g., during the heuristic spot-finding cruise phase before RequestDecision() begins),
             // so we never alter the deterministic FixedUpdate scan timing during RL steps.
@@ -1341,7 +1784,7 @@ namespace UnityStandardAssets.Vehicles.Car
 
         private void OnGUI()
         {
-            if (!ShouldRenderVisuals() || !show3DPointCloudViewer || primaryVisualSensor != this || localPointCloudXYZ == null || normalizedRanges == null)
+            if (!ShouldRenderVisuals() || primaryVisualSensor != this)
             {
                 return;
             }
@@ -1351,6 +1794,22 @@ namespace UnityStandardAssets.Vehicles.Car
                 viewerWhiteTex = new Texture2D(1, 1);
                 viewerWhiteTex.SetPixel(0, 0, Color.white);
                 viewerWhiteTex.Apply();
+            }
+
+            if (useGpuRgbCameras)
+            {
+                if (!showRgbSurroundViewer || rgbAtlasRenderTexture == null)
+                {
+                    return;
+                }
+
+                DrawRgbSurroundAtlasGui();
+                return;
+            }
+
+            if (!show3DPointCloudViewer || localPointCloudXYZ == null || normalizedRanges == null)
+            {
+                return;
             }
 
             const float margin = 12f;
@@ -1587,6 +2046,242 @@ namespace UnityStandardAssets.Vehicles.Car
 
             GUI.matrix = prevMatrix;
             GUI.color = prevColor;
+        }
+
+        private void DrawRgbSurroundAtlasGui()
+        {
+            int cols = Mathf.Max(1, rgbAtlasColumns);
+            int rows = Mathf.Max(1, rgbAtlasRows);
+            const float margin = 12f;
+            const float tileDisplaySize = 84f;
+            float viewWidth = cols * tileDisplaySize;
+            float viewHeight = rows * tileDisplaySize;
+            const float footerHeight = 36f;
+
+            Rect panelRect = new Rect(margin, margin, viewWidth + 16f, viewHeight + footerHeight + 30f);
+            Rect viewportRect = new Rect(panelRect.x + 8f, panelRect.y + 24f, viewWidth, viewHeight);
+
+            GUI.color = new Color(0.07f, 0.08f, 0.11f, 0.92f);
+            GUI.DrawTexture(panelRect, viewerWhiteTex);
+
+            GUI.color = Color.white;
+            GUIStyle headerStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 11,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleLeft
+            };
+            GUI.Label(
+                new Rect(panelRect.x + 10f, panelRect.y + 4f, viewWidth - 10f, 18f),
+                $"8-Camera GPU RGB Surround Atlas ({cols}×{rows} @ {rgbCameraWidth}×{rgbCameraHeight})",
+                headerStyle);
+
+            Texture displayTex = rgbAtlasReadbackTexture != null ? (Texture)rgbAtlasReadbackTexture : rgbAtlasRenderTexture;
+            if (displayTex != null)
+            {
+                GUI.DrawTexture(viewportRect, displayTex, ScaleMode.StretchToFill, false);
+            }
+
+            GUIStyle cellLabelStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 9,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.UpperLeft
+            };
+
+            int camCount = lidarCameras != null ? lidarCameras.Length : 8;
+            for (int i = 0; i < camCount; i++)
+            {
+                int col = i % cols;
+                int rowFromTop = (i / cols) % rows;
+                float cellX = viewportRect.x + col * tileDisplaySize;
+                float cellY = viewportRect.y + rowFromTop * tileDisplaySize;
+
+                GUI.color = new Color(0f, 0f, 0f, 0.55f);
+                GUI.DrawTexture(new Rect(cellX + 2f, cellY + 2f, tileDisplaySize - 4f, 15f), viewerWhiteTex);
+
+                GUI.color = new Color(0.95f, 0.98f, 1f, 0.95f);
+                string label = i < SurroundCameraLabels.Length ? SurroundCameraLabels[i] : $"Cam {i}";
+                GUI.Label(new Rect(cellX + 4f, cellY + 1f, tileDisplaySize - 6f, 16f), label, cellLabelStyle);
+            }
+
+            GUIStyle footerStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 10,
+                alignment = TextAnchor.UpperLeft
+            };
+            GUI.color = Color.white;
+            Rect footerRect = new Rect(panelRect.x + 8f, viewportRect.yMax + 4f, viewWidth, footerHeight);
+            GUI.Label(
+                footerRect,
+                $"Atlas Tensor: {RgbAtlasHeight}×{RgbAtlasWidth}×3 RGB  |  Per-Camera: {rgbCameraWidth}×{rgbCameraHeight}×3\n" +
+                $"Encoder: Shared-Weight Multi-View 2D CNN (SB3 MultiInputPolicy)",
+                footerStyle);
+        }
+    }
+
+    /// <summary>
+    /// ML-Agents SensorComponent that exposes the stitched 8-camera 64x64 GPU RGB Atlas (256x128x3)
+    /// to Python (mlagents_envs / UnityToGymWrapper / Stable-Baselines3 MultiInputPolicy).
+    /// </summary>
+    public class SurroundRgbAtlasSensorComponent : SensorComponent, IDisposable
+    {
+        private CameraBasedLidarSensor cameraRigSensor;
+        private SurroundRgbAtlasSensor sensorInstance;
+        private string sensorName = "SurroundRgbAtlas";
+        private SensorCompressionType compressionType = SensorCompressionType.PNG;
+
+        public void BindSensor(
+            CameraBasedLidarSensor rigSensor,
+            string name = "SurroundRgbAtlas",
+            SensorCompressionType compression = SensorCompressionType.PNG)
+        {
+            cameraRigSensor = rigSensor;
+            sensorName = string.IsNullOrEmpty(name) ? "SurroundRgbAtlas" : name;
+            compressionType = compression;
+            if (sensorInstance != null)
+            {
+                sensorInstance.CompressionType = compressionType;
+            }
+        }
+
+        public override ISensor[] CreateSensors()
+        {
+            Dispose();
+            if (cameraRigSensor == null)
+            {
+                cameraRigSensor = GetComponent<CameraBasedLidarSensor>();
+            }
+
+            sensorInstance = new SurroundRgbAtlasSensor(cameraRigSensor, sensorName, compressionType);
+            return new ISensor[] { sensorInstance };
+        }
+
+        public void Dispose()
+        {
+            if (sensorInstance != null)
+            {
+                sensorInstance.Dispose();
+                sensorInstance = null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Custom ML-Agents ISensor wrapping the 8-camera GPU RGB Surround Atlas (256x128x3).
+    /// Uses (Height, Width, Channels) = (128, 256, 3) ObservationSpec to match mlagents_envs PNG decompression shape.
+    /// </summary>
+    public class SurroundRgbAtlasSensor : ISensor, IDisposable
+    {
+        private readonly CameraBasedLidarSensor cameraRigSensor;
+        private readonly string sensorName;
+        private readonly int width;
+        private readonly int height;
+        private readonly ObservationSpec observationSpec;
+        private SensorCompressionType compressionType;
+        private Texture2D fallbackTexture;
+
+        public SensorCompressionType CompressionType
+        {
+            get => compressionType;
+            set => compressionType = value;
+        }
+
+        public SurroundRgbAtlasSensor(
+            CameraBasedLidarSensor rigSensor,
+            string name,
+            SensorCompressionType compression)
+        {
+            cameraRigSensor = rigSensor;
+            sensorName = string.IsNullOrEmpty(name) ? "SurroundRgbAtlas" : name;
+            compressionType = compression;
+
+            width = cameraRigSensor != null ? cameraRigSensor.RgbAtlasWidth : 256;
+            height = cameraRigSensor != null ? cameraRigSensor.RgbAtlasHeight : 128;
+
+            // Use (Height, Width, 3) ObservationSpec so Python mlagents_envs 0.30.0 PNG decompression
+            // shape (H, W, 3) matches ObservationProto.shape without shape mismatch exceptions.
+            observationSpec = new ObservationSpec(
+                new InplaceArray<int>(height, width, 3),
+                new InplaceArray<DimensionProperty>(
+                    DimensionProperty.TranslationalEquivariance,
+                    DimensionProperty.TranslationalEquivariance,
+                    DimensionProperty.None),
+                ObservationType.Default);
+        }
+
+        public string GetName() => sensorName;
+
+        public ObservationSpec GetObservationSpec() => observationSpec;
+
+        public CompressionSpec GetCompressionSpec() => new CompressionSpec(compressionType);
+
+        public void Update()
+        {
+            if (cameraRigSensor != null && cameraRigSensor.useGpuRgbCameras)
+            {
+                cameraRigSensor.CaptureRgbAtlas(forceImmediate: true);
+            }
+        }
+
+        public void Reset() { }
+
+        public byte[] GetCompressedObservation()
+        {
+            Texture2D tex = GetActiveRgbTexture();
+            return tex.EncodeToPNG();
+        }
+
+        public int Write(ObservationWriter writer)
+        {
+            Texture2D tex = GetActiveRgbTexture();
+            Color32[] pixels = tex.GetPixels32();
+            int idx = 0;
+
+            for (int h = height - 1; h >= 0; h--)
+            {
+                int rowOffset = h * width;
+                for (int w = 0; w < width; w++)
+                {
+                    Color32 c = pixels[rowOffset + w];
+                    writer[idx++] = c.r / 255f;
+                    writer[idx++] = c.g / 255f;
+                    writer[idx++] = c.b / 255f;
+                }
+            }
+
+            return height * width * 3;
+        }
+
+        private Texture2D GetActiveRgbTexture()
+        {
+            if (cameraRigSensor != null)
+            {
+                Texture2D latest = cameraRigSensor.LatestRgbAtlasTexture;
+                if (latest == null || latest.width != width || latest.height != height)
+                {
+                    latest = cameraRigSensor.CaptureRgbAtlas(forceImmediate: true);
+                }
+                if (latest != null)
+                {
+                    return latest;
+                }
+            }
+
+            if (fallbackTexture == null)
+            {
+                fallbackTexture = new Texture2D(width, height, TextureFormat.RGB24, false);
+            }
+            return fallbackTexture;
+        }
+
+        public void Dispose()
+        {
+            if (fallbackTexture != null)
+            {
+                UnityEngine.Object.Destroy(fallbackTexture);
+                fallbackTexture = null;
+            }
         }
     }
 }

@@ -18,11 +18,15 @@ namespace UnityStandardAssets.Vehicles.Car{
         public float inTargetMultiplier = 1.5f;
         public GameObject target;
         public Camera[] carCameras;
-        public int cameraWidth = 200;
-        public int cameraHeight = 200;
+        public int cameraWidth = 64;
+        public int cameraHeight = 64;
         public bool cameraGrayScale = false;
         public SensorCompressionType sensorCompressionType = SensorCompressionType.PNG;
         public bool useLegacyRgbCameraSensors = false;
+
+        [Header("8-Camera GPU RGB Surround Sensor Settings")]
+        public bool useGpuRgbCameras = true;
+        public bool showRgbSurroundViewer = true;
 
         [Header("Camera-Based 3D LiDAR Sensor Settings")]
         public bool useLidarSensor = true;
@@ -53,6 +57,19 @@ namespace UnityStandardAssets.Vehicles.Car{
         public bool visualizeHybridAStarPath = true;
         public bool visualizeHybridAStarCarPoses = true;
         public bool visualizeHybridAStarWheels = true;
+
+        [Header("Door-Opening & Neighbor Clearance Reward Settings")]
+        [Tooltip("Hard-coded minimum side-to-side lateral clearance (in meters) required so neither the ego car nor neighboring cars block door opening.")]
+        public float minDoorOpenDistance = 0.55f;
+
+        [Tooltip("Comfortable real-world side-to-side lateral clearance (in meters) allowing both ego and neighboring car owners to open their doors comfortably.")]
+        public float comfortableDoorOpenDistance = 0.75f;
+
+        [Tooltip("Step reward/penalty weight for maintaining comfortable, symmetric door-opening clearance from neighboring cars.")]
+        public float doorClearanceRewardWeight = 0.5f;
+
+        [Tooltip("Extra terminal reward bonus awarded when the ego car parks with comfortable, unobstructed door-opening clearance on both sides.")]
+        public float comfortableDoorParkingBonus = 20f;
 
         public bool enableLogging = true;
 
@@ -110,6 +127,17 @@ namespace UnityStandardAssets.Vehicles.Car{
                 //Debug.Log("Direction change rewardX: " + directionChangeX + " rewardZ: " + directionChangeZ + " tot: " + totDirectionChangeReward);
             }
 
+            float minDoorClearance = GetDoorOpeningClearance(
+                out float leftDoorClearance,
+                out float rightDoorClearance,
+                out float lateralAsymmetry);
+
+            // Continuous penalty whenever the ego car encroaches into a neighboring car's door zone (blocking either ego or neighbor door)
+            if(minDoorClearance < minDoorOpenDistance){
+                float blockedRatio = Mathf.Clamp01((minDoorOpenDistance - minDoorClearance) / Mathf.Max(0.1f, minDoorOpenDistance));
+                reward -= doorClearanceRewardWeight * (0.5f + blockedRatio);
+            }
+
             if(inTarget){
                 float angleToTarget = Vector3.Angle(transform.forward, target.transform.forward);
                 angleToTarget = Mathf.Clamp(angleToTarget, 0f, 45f);
@@ -121,13 +149,24 @@ namespace UnityStandardAssets.Vehicles.Car{
                 // Reward for minimising the angle to the target
                 reward += totAngleChangeReward;
 
-                float distanceToTarget = Vector3.Distance(transform.position, target.transform.position);
+                // Reward comfortable door-opening clearance and symmetric centering relative to neighboring cars
+                float doorComfortScore = 0f;
+                if(minDoorClearance >= minDoorOpenDistance){
+                    float clearanceSpan = Mathf.Max(0.05f, comfortableDoorOpenDistance - minDoorOpenDistance);
+                    float clearanceScore = Mathf.Clamp01((minDoorClearance - minDoorOpenDistance) / clearanceSpan);
+                    float symmetryScore = 1f - Mathf.Clamp01(lateralAsymmetry / Mathf.Max(0.2f, comfortableDoorOpenDistance));
+                    doorComfortScore = 0.6f * clearanceScore + 0.4f * symmetryScore;
+                    reward += doorClearanceRewardWeight * doorComfortScore;
+                }
 
-                // Check if car was able to park and reward it accordingly
+                float distanceToTarget = Vector3.Distance(transform.position, target.transform.position);
+                bool doorsUnblocked = minDoorClearance >= minDoorOpenDistance;
+
+                // Check if car was able to park without blocking either ego or neighboring car doors
                 //Debug.Log("Distance to target: " + distanceToTarget + "Angle to target: " + angleToTarget + "Speed: " + carController.CurrentSpeed);
-                if(angleToTarget < 5f && distanceToTarget < 1f && carController.CurrentSpeed < 3f){
+                if(angleToTarget < 5f && distanceToTarget < 1f && carController.CurrentSpeed < 3f && doorsUnblocked){
                     Debug.Log("Car parked!");
-                    reward += 100f;
+                    reward += 100f + (comfortableDoorParkingBonus * doorComfortScore);
                     EndEpisode();
                 }
 
@@ -147,11 +186,25 @@ namespace UnityStandardAssets.Vehicles.Car{
             return reward;            
         }
 
-        private void SetupHybridAStarPlanner(){
-            if(!useHybridAStar){
-                return;
+        private float GetDoorOpeningClearance(out float leftDoorClearance, out float rightDoorClearance, out float lateralAsymmetry){
+            if(pathPlanner == null){
+                pathPlanner = GetComponent<HybridAStarPlanner>();
+                if(pathPlanner == null){
+                    pathPlanner = gameObject.AddComponent<HybridAStarPlanner>();
+                    pathPlanner.InitializeVehicleGeometry(carController);
+                }
             }
 
+            return pathPlanner.EvaluateDoorOpeningClearance(
+                transform.position,
+                transform.rotation,
+                out leftDoorClearance,
+                out rightDoorClearance,
+                out _,
+                out lateralAsymmetry);
+        }
+
+        private void SetupHybridAStarPlanner(){
             if(pathPlanner == null){
                 pathPlanner = GetComponent<HybridAStarPlanner>();
             }
@@ -159,9 +212,11 @@ namespace UnityStandardAssets.Vehicles.Car{
                 pathPlanner = gameObject.AddComponent<HybridAStarPlanner>();
             }
 
+            pathPlanner.minDoorOpenClearance = minDoorOpenDistance;
+            pathPlanner.comfortableDoorOpenClearance = comfortableDoorOpenDistance;
             pathPlanner.waypointReachThreshold = waypointReachThreshold;
             pathPlanner.allowBidirectionalGoalHeading = false;
-            pathPlanner.visualizePathInEditor = Application.isEditor && visualizeHybridAStarPath;
+            pathPlanner.visualizePathInEditor = Application.isEditor && useHybridAStar && visualizeHybridAStarPath;
             pathPlanner.visualizeCarPoses = visualizeHybridAStarCarPoses;
             pathPlanner.visualizeWheelPositions = visualizeHybridAStarWheels;
             pathPlanner.InitializeVehicleGeometry(carController);
@@ -171,14 +226,14 @@ namespace UnityStandardAssets.Vehicles.Car{
             BehaviorParameters behaviorParams = GetComponent<BehaviorParameters>();
             if(behaviorParams != null && behaviorParams.BrainParameters != null){
                 int pathObsSize = useHybridAStar ? (pathPlanner != null ? pathPlanner.ObservationSize : 2) : 0;
-                int lidarObsSize = (useLidarSensor && lidarSensor != null) ? lidarSensor.ObservationSize : 0;
+                int lidarObsSize = (!useGpuRgbCameras && useLidarSensor && lidarSensor != null) ? lidarSensor.ObservationSize : 0;
                 behaviorParams.BrainParameters.VectorObservationSize = 1 + pathObsSize + lidarObsSize;
                 behaviorParams.BrainParameters.NumStackedVectorObservations = 1;
             }
         }
 
         private void SetupLidarSensor(){
-            if(!useLidarSensor){
+            if(!useLidarSensor && !useGpuRgbCameras){
                 return;
             }
 
@@ -188,6 +243,18 @@ namespace UnityStandardAssets.Vehicles.Car{
             if(lidarSensor == null){
                 lidarSensor = gameObject.AddComponent<CameraBasedLidarSensor>();
             }
+
+            int rgbW = (cameraWidth <= 0 || cameraWidth == 200) ? 64 : cameraWidth;
+            int rgbH = (cameraHeight <= 0 || cameraHeight == 200) ? 64 : cameraHeight;
+            cameraWidth = rgbW;
+            cameraHeight = rgbH;
+            cameraGrayScale = false;
+
+            lidarSensor.useGpuRgbCameras = useGpuRgbCameras;
+            lidarSensor.rgbCameraWidth = rgbW;
+            lidarSensor.rgbCameraHeight = rgbH;
+            lidarSensor.rgbCompressionType = sensorCompressionType;
+            lidarSensor.showRgbSurroundViewer = Application.isEditor && showRgbSurroundViewer;
 
             lidarSensor.horizontalSamplesPerCamera = lidarHorizontalSamplesPerCamera;
             lidarSensor.verticalChannels = Mathf.Max(2, lidarVerticalChannels);
@@ -248,6 +315,9 @@ namespace UnityStandardAssets.Vehicles.Car{
             rb.transform.rotation = startRotation;
             rb.linearVelocity = Vector3.zero;
             rb.angularVelocity = Vector3.zero;
+            if(carController != null){
+                carController.ResetSteering();
+            }
             Physics.SyncTransforms();
 
             if(lidarSensor != null){
@@ -307,6 +377,12 @@ namespace UnityStandardAssets.Vehicles.Car{
             carController = GetComponent<CarController>();
             rb = GetComponent<Rigidbody>();
             defaultParameters = Academy.Instance.EnvironmentParameters;
+
+            RayPerceptionSensorComponent3D unusedRaySensor = GetComponent<RayPerceptionSensorComponent3D>();
+            if (unusedRaySensor != null)
+            {
+                DestroyImmediate(unusedRaySensor);
+            }
             
             startPosition = transform.position;
             startRotation = transform.rotation;
@@ -347,7 +423,7 @@ namespace UnityStandardAssets.Vehicles.Car{
                 }
             }
 
-            if(useLidarSensor && lidarSensor != null){
+            if(!useGpuRgbCameras && useLidarSensor && lidarSensor != null){
                 float[] lidarObservations = lidarSensor.Perceive();
                 sensor.AddObservation(lidarObservations);
             }
